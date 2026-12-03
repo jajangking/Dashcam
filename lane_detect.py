@@ -1,23 +1,26 @@
 #!/usr/bin/env python3
 """
-Prototipe deteksi jalan/marka jalur (lane detection) untuk video dashcam.
+Pemrosesan gambar/video dashcam dengan detektor jalur (lane_v2.LaneDetector).
 
-Metode: deteksi tepi (Canny) + ROI + Hough transform untuk garis marka.
-Cocok sebagai baseline; hasil sangat bergantung pada pencahayaan, cuaca,
-dan kejelasan marka jalan.
+Metode utama: masker warna + pencarian jendela + fit kurva robust dengan
+filter temporal (lihat lane_v2.py). Metode lama (Canny + Hough) masih ada
+sebagai baseline pembanding dan hanya dipakai kalau diminta secara eksplisit
+lewat --baseline.
 
 Contoh pakai:
   python lane_detect.py --input input.mp4 --output output.mp4
   python lane_detect.py --image frame.jpg --output out.jpg
+  python lane_detect.py --input input.mp4 --output out.mp4 --baseline
 """
 
 import argparse
+import struct
 import math
 import os
 import shutil
 import subprocess
 import tempfile
-from typing import Callable, List, Optional, Tuple
+from typing import Optional, Tuple
 
 import cv2
 import numpy as np
@@ -29,19 +32,88 @@ def region_of_interest(img: np.ndarray, vertices: np.ndarray) -> np.ndarray:
     return cv2.bitwise_and(img, mask)
 
 
-def make_line_points(
-    y1: int, y2: int, line: np.ndarray
-) -> Optional[Tuple[int, int, int, int]]:
-    x1, y_1, x2, y_2 = line.reshape(4)
-    if x2 == x1:
+def _notify(cb, *args) -> None:
+    """Panggil callback pelapor (progres/status); kegagalannya tidak boleh
+    menghentikan pemrosesan."""
+    if cb is None:
+        return
+    try:
+        cb(*args)
+    except Exception:
+        pass
+
+
+MAX_IMAGE_PIXELS = 64 * 1024 * 1024     # 8K (33 MP) masih boleh; "JPEG bomb" ditolak
+
+_SOF_MARKERS = frozenset(
+    (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF)
+)
+
+
+def encoded_size(data) -> Optional[Tuple[int, int]]:
+    """(lebar, tinggi) dari header JPEG/PNG tanpa men-decode; None kalau tidak dikenal.
+
+    Dipakai untuk menolak gambar dengan dimensi raksasa sebelum OpenCV
+    mengalokasikan ratusan MB untuk men-decode-nya.
+    """
+    data = bytes(data[:1 << 16])
+    if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
+        w, h = struct.unpack(">II", data[16:24])
+        return int(w), int(h)
+    if data[:2] != b"\xff\xd8":
         return None
-    slope = (y_2 - y_1) / (x2 - x1)
-    intercept = y_1 - slope * x1
-    if abs(slope) < 1e-3:
+    i, n = 2, len(data)
+    while i + 3 < n:
+        if data[i] != 0xFF:
+            i += 1
+            continue
+        marker = data[i + 1]
+        if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:      # tanpa payload
+            i += 2
+            continue
+        if marker == 0xFF:                                         # byte pengisi
+            i += 1
+            continue
+        seg_len = (data[i + 2] << 8) | data[i + 3]
+        if marker in _SOF_MARKERS and i + 9 <= n:
+            h = (data[i + 5] << 8) | data[i + 6]
+            w = (data[i + 7] << 8) | data[i + 8]
+            return int(w), int(h)
+        if seg_len < 2:
+            break
+        i += 2 + seg_len
+    return None
+
+
+def read_image(path: str) -> Optional[np.ndarray]:
+    """cv2.imread yang aman untuk path dengan karakter non-ASCII.
+
+    Mengembalikan None kalau berkas tidak ada / tidak bisa dibaca, dan
+    melempar ValueError kalau gambarnya terlalu besar (lihat MAX_IMAGE_PIXELS).
+    """
+    try:
+        data = np.fromfile(str(path), dtype=np.uint8)
+    except OSError:
         return None
-    x1_out = int((y1 - intercept) / slope)
-    x2_out = int((y2 - intercept) / slope)
-    return x1_out, int(y1), x2_out, int(y2)
+    if data.size == 0:
+        return None
+    size = encoded_size(data)
+    if size and size[0] * size[1] > MAX_IMAGE_PIXELS:
+        raise ValueError(f"Gambar terlalu besar: {size[0]}x{size[1]} piksel")
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
+
+
+def write_image(path: str, img: np.ndarray) -> bool:
+    """cv2.imwrite yang aman untuk path dengan karakter non-ASCII."""
+    ext = os.path.splitext(str(path))[1].lower() or ".jpg"
+    ok, buf = cv2.imencode(ext, img)
+    if not ok:
+        return False
+    try:
+        buf.tofile(str(path))
+    except OSError:
+        return False
+    return True
 
 
 def average_lane_lines(
@@ -121,17 +193,6 @@ def detect_lanes(frame: np.ndarray):
     return left, right, roi_vertices
 
 
-def _smooth_line(prev, curr, alpha=0.25):
-    if curr is None:
-        if prev is None:
-            return None
-        # peluruhkan perlahan agar tidak hilang mendadak
-        return prev
-    if prev is None:
-        return curr
-    return tuple(int((1 - alpha) * p + alpha * c) for p, c in zip(prev, curr))
-
-
 def _transcode_h264(in_path: str, out_path: str) -> bool:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -185,33 +246,28 @@ def draw_overlay(
 
 
 def process_image(input_path: str, output_path: str, progress_cb=None, mask_path: Optional[str] = None) -> None:
-    from lane_v2 import LaneDetector
+    """Deteksi jalur pada satu gambar. mask_path (opsional) menyimpan gambar
+    debug: area masker marka diwarnai di atas frame."""
+    try:
+        from lane_v2 import LaneDetector
+    except Exception as e:  # jangan diam-diam memakai baseline
+        raise RuntimeError(f"Detektor jalur tidak bisa dimuat: {e}") from e
 
-    if progress_cb:
-        try:
-            progress_cb(0, 1, "Membaca gambar")
-        except Exception:
-            pass
-    frame = cv2.imread(input_path)
+    _notify(progress_cb, 0, 1, "Membaca gambar")
+    try:
+        frame = read_image(input_path)
+    except ValueError as e:
+        raise RuntimeError(str(e)) from e
     if frame is None:
         raise RuntimeError(f"Gagal membaca gambar: {input_path}")
     det = LaneDetector()
-    if progress_cb:
-        try:
-            progress_cb(0, 1, "Mendeteksi jalur")
-        except Exception:
-            pass
+    _notify(progress_cb, 0, 1, "Mendeteksi jalur")
     out, info = det.process(frame)
     if mask_path:
-        roi = det.roi_vertices(frame.shape[0], frame.shape[1])
-        dbg = det.draw(frame, roi, det.color_mask(frame, roi))
-        cv2.imwrite(mask_path, dbg)
-    if progress_cb:
-        try:
-            progress_cb(1, 1, "Menyimpan hasil")
-        except Exception:
-            pass
-    if not cv2.imwrite(output_path, out):
+        if not write_image(mask_path, det.debug_overlay(frame)):
+            raise RuntimeError(f"Gagal menulis gambar masker: {mask_path}")
+    _notify(progress_cb, 1, 1, "Menyimpan hasil")
+    if not write_image(output_path, out):
         raise RuntimeError(f"Gagal menulis output: {output_path}")
     print(f"Tersimpan: {output_path} (kiri={info['left']}, kanan={info['right']})")
 
@@ -223,7 +279,10 @@ def process_video(
     progress_cb=None,
     status_cb=None,
     stats_out: Optional[dict] = None,
+    baseline: bool = False,
 ) -> int:
+    """Proses video frame demi frame. baseline=True memakai metode lama
+    (Canny + Hough) sebagai pembanding; kalau tidak, lane_v2 wajib tersedia."""
     cap = cv2.VideoCapture(input_path)
     if not cap.isOpened():
         raise RuntimeError(f"Gagal membuka video: {input_path}")
@@ -244,14 +303,26 @@ def process_video(
 
     fourcc = cv2.VideoWriter_fourcc(*"mp4v")
     writer = cv2.VideoWriter(work_output, fourcc, fps, (width, height))
+    if not writer.isOpened():
+        cap.release()
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        raise RuntimeError(f"Gagal membuka penulis video: {work_output}")
 
     frames = 0
-    try:
-        from lane_v2 import LaneDetector
+    det = None
+    if not baseline:
+        try:
+            from lane_v2 import LaneDetector
 
-        det = LaneDetector()
-    except Exception:
-        det = None
+            det = LaneDetector()
+        except Exception as e:  # jangan diam-diam memakai baseline
+            cap.release()
+            writer.release()
+            raise RuntimeError(f"Detektor jalur tidak bisa dimuat: {e}") from e
 
     stats = None
     if stats_out is not None:
@@ -301,14 +372,9 @@ def process_video(
                         prev_x[side] = xb
                     else:
                         prev_x[side] = None
-                stats_out.clear()
-                stats_out.update(stats)
 
             if progress_cb and (frames == 1 or frames % 10 == 0 or (total and frames == total)):
-                try:
-                    progress_cb(frames, total)
-                except Exception:
-                    pass
+                _notify(progress_cb, frames, total)
             if show:
                 cv2.imshow("lane_detect", out)
                 if cv2.waitKey(1) & 0xFF == ord("q"):
@@ -334,11 +400,7 @@ def process_video(
         stats_out.update(stats)
 
     if use_transcode and tmp_path:
-        if status_cb:
-            try:
-                status_cb("Mengonversi video ke H.264 agar bisa diputar di browser")
-            except Exception:
-                pass
+        _notify(status_cb, "Mengonversi video ke H.264 agar bisa diputar di browser")
         ok = _transcode_h264(tmp_path, output_path)
         try:
             os.remove(tmp_path)
@@ -347,11 +409,7 @@ def process_video(
         if not ok:
             raise RuntimeError("Gagal mengonversi video ke H.264 untuk kompatibilitas browser")
 
-    if progress_cb:
-        try:
-            progress_cb(frames, total or frames)
-        except Exception:
-            pass
+    _notify(progress_cb, frames, total or frames)
     print(f"Selesai: {frames} frame -> {output_path}")
     return frames
 
@@ -362,15 +420,19 @@ def main() -> None:
     ap.add_argument("--image", help="Path gambar input (jpg/png)")
     ap.add_argument("--output", required=True, help="Path file output")
     ap.add_argument("--show", action="store_true", help="Tampilkan preview (jika GUI tersedia)")
+    ap.add_argument("--baseline", action="store_true",
+                    help="Pakai metode lama (Canny + Hough) sebagai pembanding")
     args = ap.parse_args()
 
     if bool(args.input) == bool(args.image):
         raise SystemExit("Pilih salah satu: --input <video> atau --image <gambar>")
 
     if args.image:
+        if args.baseline:
+            raise SystemExit("--baseline hanya untuk video")
         process_image(args.image, args.output)
     else:
-        process_video(args.input, args.output, show=args.show)
+        process_video(args.input, args.output, show=args.show, baseline=args.baseline)
 
 
 if __name__ == "__main__":

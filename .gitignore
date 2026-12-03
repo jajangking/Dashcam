@@ -1,5 +1,6 @@
 # Python
 __pycache__/
+.pytest_cache/
 *.py[cod]
 
 # Log
@@ -16,3 +17,6 @@ venv/
 
 # Mode live
 static/*.map
+
+# Uji UI live (npm i --no-save jsdom)
+node_modules/
